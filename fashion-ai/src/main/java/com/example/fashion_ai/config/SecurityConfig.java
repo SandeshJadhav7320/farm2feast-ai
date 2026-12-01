@@ -74,7 +74,7 @@ public class SecurityConfig {
 
         // Allow your deployed Netlify frontend
         configuration.setAllowedOrigins(
-                List.of("https://farm2feast.netlify.app")
+                List.of("https://farm2feast.netlify.app","http://localhost:5173")
         );
 
         // Allow HTTP methods
