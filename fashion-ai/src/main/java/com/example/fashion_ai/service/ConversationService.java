@@ -1,10 +1,15 @@
+
 package com.example.fashion_ai.service;
 
 import java.time.LocalDateTime;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+
 import org.springframework.stereotype.Service;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
@@ -26,17 +31,21 @@ import com.example.fashion_ai.tool.OrderTools;
 import com.example.fashion_ai.tool.CartTools;
 import com.example.fashion_ai.tool.CheckoutTools;
 
-
 @Service
 public class ConversationService {
 
+    private static final Logger log =
+            LoggerFactory.getLogger(ConversationService.class);
+
     private final ChatClient chatClient;
     private final ChatClient extractionChatClient;
+
     private final ChatConversationRepository conversationRepository;
     private final ProductApiClient productApiClient;
     private final OrderProductApiClient orderApiClient;
     private final CartApiClient cartApiClient;
     private final CheckoutService checkoutService;
+
 
     public ConversationService(
             ChatClient.Builder builder,
@@ -47,10 +56,10 @@ public class ConversationService {
             CartApiClient cartApiClient,
             CheckoutService checkoutService) {
 
-        // Client used to understand customer requirements
+        // Client for extracting product search requirements.
         this.extractionChatClient = builder.build();
 
-        // Client used for normal conversation with memory
+        // Main AI client with conversation memory.
         this.chatClient = builder
                 .defaultAdvisors(
                         MessageChatMemoryAdvisor.builder(chatMemory).build()
@@ -64,53 +73,118 @@ public class ConversationService {
         this.checkoutService = checkoutService;
     }
 
+
     public ChatResponse chat(
             Long customerId,
             String conversationId,
             String message,
             String jwtToken) {
 
-        // Create a separate product collector for this chat request.
+        log.info("========== CONVERSATION SERVICE STARTED ==========");
+        log.info("Customer ID: {}", customerId);
+        log.info("Incoming conversation ID: {}", conversationId);
+        log.info("Incoming message: {}", message);
+
+
+        // STEP 1: Validate request values.
+
+        if (conversationId == null || conversationId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Conversation ID cannot be null or empty."
+            );
+        }
+
+        if (message == null || message.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Message cannot be empty."
+            );
+        }
+
+
+        // STEP 2: Create product collector.
+
         ProductCollector productCollector = new ProductCollector();
 
-        // Verify conversation ownership.
-        ChatConversation conversation =
-                conversationRepository
-                        .findByConversationIdAndCustomerId(
-                                conversationId,
-                                customerId
-                        )
-                        .orElseGet(() -> {
 
-                            if (conversationRepository.existsByConversationId(
-                                    conversationId)) {
+        // STEP 3: Find existing conversation or create a new one.
 
-                                throw new ResponseStatusException(
-                                        HttpStatus.FORBIDDEN,
-                                        "You are not allowed to access this conversation."
-                                );
-                            }
+        log.info("Checking conversation in database...");
 
-                            ChatConversation newConversation =
-                                    new ChatConversation();
+        ChatConversation conversation;
 
-                            newConversation.setConversationId(conversationId);
-                            newConversation.setCustomerId(customerId);
-                            newConversation.setCreatedAt(LocalDateTime.now());
+        try {
 
-                            return conversationRepository.save(newConversation);
-                        });
+            conversation = conversationRepository
+                    .findByConversationIdAndCustomerId(
+                            conversationId,
+                            customerId
+                    )
+                    .orElseGet(() -> {
 
-        // Handle explicit checkout confirmation before calling the AI model.
+                        log.info("Conversation not found. Creating new conversation.");
+
+                        if (conversationRepository.existsByConversationId(
+                                conversationId)) {
+
+                            throw new ResponseStatusException(
+                                    HttpStatus.FORBIDDEN,
+                                    "You are not allowed to access this conversation."
+                            );
+                        }
+
+                        ChatConversation newConversation =
+                                new ChatConversation();
+
+                        newConversation.setConversationId(conversationId);
+                        newConversation.setCustomerId(customerId);
+                        newConversation.setCreatedAt(LocalDateTime.now());
+
+                        return conversationRepository.save(newConversation);
+                    });
+
+        } catch (Exception e) {
+
+            log.error("Error while finding or creating conversation.", e);
+            throw e;
+        }
+
+
+        // STEP 4: Verify conversation ID.
+
+        log.info("========== CONVERSATION CHECK ==========");
+        log.info("Request conversation ID: {}", conversationId);
+        log.info("Database conversation ID: {}",
+                conversation.getConversationId());
+
+        if (conversation.getConversationId() == null ||
+                conversation.getConversationId().isBlank()) {
+
+            log.error("Conversation ID is null after database lookup/save.");
+
+            throw new IllegalStateException(
+                    "Conversation ID is missing."
+            );
+        }
+
+        String savedConversationId = conversation.getConversationId();
+
+        log.info("Conversation successfully retrieved or created.");
+        log.info("Verified conversation ID: {}", savedConversationId);
+
+
+        // STEP 5: Handle checkout confirmation.
+
         String normalizedMessage = message.trim()
                 .replaceAll("[.!]+$", "")
                 .trim();
 
         if (normalizedMessage.equalsIgnoreCase("CONFIRM ORDER")) {
 
+            log.info("Checkout confirmation received.");
+
             String checkoutMessage = checkoutService.confirmCheckout(
                     customerId,
-                    conversation.getConversationId(),
+                    savedConversationId,
                     jwtToken,
                     productCollector
             );
@@ -121,124 +195,204 @@ public class ConversationService {
             );
         }
 
-        // STEP 1, 2, 3: Search products only when required.
+
+        // STEP 6: Search products only when required.
 
         StringBuilder productContext = new StringBuilder();
 
         if (shouldSearchProducts(message)) {
 
-        ProductPageResponse productPage = null;
+            log.info("Product search is required.");
 
-        // CASE 1: Customer wants to see the complete product catalogue.
-        if (isGeneralProductBrowseRequest(message)) {
+            ProductPageResponse productPage = null;
 
-                System.out.println("Loading all available products...");
 
-                productPage = productApiClient.searchProducts(
-                        jwtToken,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        15
-                );
+            // CASE 1: Customer wants all available products.
 
-        } else {
+            if (isGeneralProductBrowseRequest(message)) {
 
-                // CASE 2: Customer wants to search for specific products.
+                log.info("========== ALL PRODUCTS SEARCH STARTED ==========");
 
-                System.out.println("Searching for specific products...");
+                try {
 
-                ProductSearchCriteria criteria =
-                        extractionChatClient.prompt()
-                                .system("""
-                                        You are a product search requirement extractor
-                                        for a Makhana shopping store.
+                    log.info("Calling store API for all products...");
 
-                                        Extract search filters from the customer's message.
+                    productPage = productApiClient.searchProducts(
+                            jwtToken,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            15
+                    );
 
-                                        Available fields:
-                                        - keyword
-                                        - category
-                                        - minPrice
-                                        - maxPrice
+                    log.info("All-products API call completed.");
 
-                                        Rules:
-                                        1. Extract only information supported by the message.
-                                        2. Use null for filters not specified.
-                                        3. Never invent product names or prices.
-                                        4. Convert prices into numeric rupee values.
-                                        5. Keep keywords short and specific.
-                                        6. Remove generic words such as "show me"
-                                        and "products".
-                                        7. For "Sweet Makhana", use keyword "Sweet".
-                                        8. Return structured data only.
-                                        """)
-                                .user(message)
-                                .call()
-                                .entity(ProductSearchCriteria.class);
+                } catch (Exception e) {
+
+                    log.error("Error while fetching all products from store API.", e);
+                    throw e;
+                }
+
+
+            } else {
+
+                // CASE 2: Customer wants specific products.
+
+                log.info("========== PRODUCT EXTRACTION STARTED ==========");
+                log.info("Conversation ID before extraction: {}",
+                        savedConversationId);
+
+                ProductSearchCriteria criteria;
+
+                try {
+
+                    criteria = extractionChatClient.prompt()
+
+                            .system("""
+                                    You are a product search requirement extractor
+                                    for a Makhana shopping store.
+
+                                    Extract search filters from the customer's message.
+
+                                    Available fields:
+                                    - keyword
+                                    - category
+                                    - minPrice
+                                    - maxPrice
+
+                                    Rules:
+                                    1. Extract only information supported by the message.
+                                    2. Use null for filters not specified.
+                                    3. Never invent product names or prices.
+                                    4. Convert prices into numeric rupee values.
+                                    5. Keep keywords short and specific.
+                                    6. Remove generic words such as "show me"
+                                    and "products".
+                                    7. For "Sweet Makhana", use keyword "Sweet".
+                                    8. Return structured data only.
+                                    """)
+
+                            .user(message)
+
+                            // Pass conversation ID to extraction AI.
+                            .advisors(advisor -> advisor.param(
+                                    ChatMemory.CONVERSATION_ID,
+                                    savedConversationId
+                            ))
+
+                            .call()
+                            .entity(ProductSearchCriteria.class);
+
+                    log.info("Product extraction completed.");
+
+                } catch (Exception e) {
+
+                    log.error("Product extraction failed.", e);
+                    throw e;
+                }
+
+
+                // Print extracted search criteria.
 
                 if (criteria != null) {
 
-                productPage = productApiClient.searchProducts(
-                        jwtToken,
-                        criteria.getKeyword(),
-                        criteria.getCategory(),
-                        criteria.getMinPrice(),
-                        criteria.getMaxPrice(),
-                        null,
-                        15
-                );
+                    log.info("Extracted keyword: {}", criteria.getKeyword());
+                    log.info("Extracted category: {}", criteria.getCategory());
+                    log.info("Extracted minimum price: {}", criteria.getMinPrice());
+                    log.info("Extracted maximum price: {}", criteria.getMaxPrice());
+
+
+                    // CASE 2A: Search using extracted criteria.
+
+                    log.info("========== SPECIFIC PRODUCT API CALL ==========");
+
+                    try {
+
+                        productPage = productApiClient.searchProducts(
+                                jwtToken,
+                                criteria.getKeyword(),
+                                criteria.getCategory(),
+                                criteria.getMinPrice(),
+                                criteria.getMaxPrice(),
+                                null,
+                                15
+                        );
+
+                        log.info("Specific product API call completed.");
+
+                    } catch (Exception e) {
+
+                        log.error("Error while searching specific products.", e);
+                        throw e;
+                    }
+
+                } else {
+
+                    log.warn("Product extraction returned null criteria.");
                 }
-        }
+            }
 
-        // CASE 3: Collect products returned by the store API.
 
-        if (productPage != null &&
-                productPage.getContent() != null) {
+            // STEP 7: Collect products returned by the store API.
+
+            if (productPage != null &&
+                    productPage.getContent() != null) {
+
+                log.info("Products received from store: {}",
+                        productPage.getContent().size());
 
                 for (StoreProduct product : productPage.getContent()) {
 
-                productCollector.add(product);
+                    productCollector.add(product);
 
-                productContext.append("""
-                        Product ID: %s
-                        Name: %s
-                        Description: %s
-                        Price: ₹%s
-                        Available Quantity: %s
-                        Category: %s
+                    productContext.append("""
+                            Product ID: %s
+                            Name: %s
+                            Description: %s
+                            Price: ₹%s
+                            Available Quantity: %s
+                            Category: %s
 
-                        """.formatted(
-                        product.getId(),
-                        product.getName(),
-                        product.getDescription(),
-                        product.getPrice(),
-                        product.getQuantity(),
-                        product.getCategory()
-                ));
+                            """.formatted(
+                            product.getId(),
+                            product.getName(),
+                            product.getDescription(),
+                            product.getPrice(),
+                            product.getQuantity(),
+                            product.getCategory()
+                    ));
                 }
-        }
 
-        if (productContext.isEmpty()) {
+            } else {
+
+                log.warn("No product content returned by store API.");
+            }
+
+
+            if (productContext.isEmpty()) {
+
                 productContext.append(
                         "No matching products were found in the store."
                 );
-        }
+            }
 
         } else {
 
-        System.out.println("Product search skipped: " + message);
+            log.info("Product search skipped for message: {}", message);
 
-        productContext.append(
-                "Product search was not required for this message. " +
-                "Do not invent or recommend products."
-        );
+            productContext.append(
+                    "Product search was not required for this message. " +
+                    "Do not invent or recommend products."
+            );
         }
 
-        // STEP 4: Generate the final AI response.
+
+        // STEP 8: Create system prompt.
+
         String systemPrompt = """
+
                 You are a friendly Makhana shopping assistant.
                 Help customers find and understand Makhana products.
                 Use simple English.
@@ -247,7 +401,6 @@ public class ConversationService {
                 from the actual store database:
 
                 %s
-
 
                 PRODUCT SEARCH RULES:
 
@@ -264,7 +417,7 @@ public class ConversationService {
 
                 5. If the store returns no products, politely tell the customer
                 that no matching products were found.
-                
+
                 Important rules:
                 1. Recommend only products in the provided information.
                 2. Never invent product names or prices.
@@ -294,6 +447,7 @@ public class ConversationService {
                 20. Never reveal private delivery addresses or phone numbers.
 
                 CART RULES:
+
                 21. When the customer asks to view their cart,
                     use the getMyCart tool.
                 22. Show only actual cart information returned by the tool.
@@ -408,155 +562,197 @@ public class ConversationService {
 
                 16. Never tell the customer that an order has been placed
                 before confirmCheckout successfully creates it.
+
                 """.formatted(productContext);
 
-        // STEP 5: Call the AI with all tools and the product collector.
-        String aiText = chatClient.prompt()
-                .system(systemPrompt)
-                .user(message)
-                .tools(
-                        new ProductTools(
-                                productApiClient,
-                                jwtToken,
-                                productCollector
-                        ),
-                        new OrderTools(
-                                orderApiClient,
-                                jwtToken,
-                                productCollector
-                        ),
-                        new CartTools(
-                                cartApiClient,
-                                productApiClient,
-                                jwtToken,
-                                productCollector
-                        ),
-                        new CheckoutTools(
-                                checkoutService,
-                                customerId,
-                                conversation.getConversationId(),
-                                jwtToken,
-                                productCollector
-                        )
-                )
-                .advisors(advisor -> advisor.param(
-                        ChatMemory.CONVERSATION_ID,
-                        conversation.getConversationId()
-                ))
-                .call()
-                .content();
 
-        // STEP 6: Return both the AI text and collected product cards.
+        // STEP 9: Call main AI with tools.
+
+        log.info("========== MAIN AI CALL STARTED ==========");
+        log.info("Conversation ID before main AI call: {}",
+                savedConversationId);
+        log.info("Customer ID: {}", customerId);
+        log.info("Message: {}", message);
+        log.info("Product cards collected: {}",
+                productCollector.getProducts().size());
+
+        String aiText;
+
+        try {
+
+            aiText = chatClient.prompt()
+                    .system(systemPrompt)
+                    .user(message)
+                    .tools(
+                            new ProductTools(
+                                    productApiClient,
+                                    jwtToken,
+                                    productCollector
+                            ),
+                            new OrderTools(
+                                    orderApiClient,
+                                    jwtToken,
+                                    productCollector
+                            ),
+                            new CartTools(
+                                    cartApiClient,
+                                    productApiClient,
+                                    jwtToken,
+                                    productCollector
+                            ),
+                            new CheckoutTools(
+                                    checkoutService,
+                                    customerId,
+                                    savedConversationId,
+                                    jwtToken,
+                                    productCollector
+                            )
+                    )
+                    .advisors(advisor -> advisor.param(
+                            ChatMemory.CONVERSATION_ID,
+                            savedConversationId
+                    ))
+                    .call()
+                    .content();
+
+            log.info("Main AI response generated successfully.");
+
+        } catch (Exception e) {
+
+            log.error(
+                    "MAIN AI CALL FAILED. Conversation ID: {}",
+                    savedConversationId,
+                    e
+            );
+
+            throw e;
+        }
+
+
+        // STEP 10: Return response.
+
+        log.info("Product cards returned: {}",
+                productCollector.getProducts().size());
+
+        log.info("========== CONVERSATION SERVICE COMPLETED ==========");
+
         return new ChatResponse(
                 aiText,
                 productCollector.getProducts()
         );
     }
 
+
+    // PRODUCT SEARCH INTENT
+
     private boolean shouldSearchProducts(String message) {
 
-    if (message == null || message.isBlank()) {
-        return false;
-    }
-
-    String text = message.toLowerCase().trim();
-
-    // Operations that do not require product catalogue searching.
-    String[] noProductSearchPhrases = {
-            "confirm order",
-            "where is my order",
-            "where's my order",
-            "track my order",
-            "track order",
-            "order status",
-            "my orders",
-            "latest order",
-            "order history",
-            "delivery status",
-            "payment status",
-            "show my cart",
-            "view my cart",
-            "check my cart",
-            "update cart",
-            "change cart quantity",
-            "remove from cart",
-            "clear my cart",
-            "thank you",
-            "thanks",
-            "hello",
-            "hi",
-            "good morning",
-            "good evening"
-    };
-
-    for (String phrase : noProductSearchPhrases) {
-        if (text.contains(phrase)) {
+        if (message == null || message.isBlank()) {
             return false;
         }
-    }
 
-    // Product-related words and actions.
-    String[] productSearchPhrases = {
-            "makhana",
-            "product",
-            "products",
-            "show me",
-            "find",
-            "search",
-            "browse",
-            "recommend",
-            "buy",
-            "purchase",
-            "want to order",
-            "place an order",
-            "direct order",
-            "add to cart",
-            "product details",
-            "product price",
-            "product stock",
-            "available products"
-    };
+        String text = message.toLowerCase().trim();
 
-    for (String phrase : productSearchPhrases) {
-        if (text.contains(phrase)) {
-            return true;
+        String[] noProductSearchPhrases = {
+                "confirm order",
+                "where is my order",
+                "where's my order",
+                "track my order",
+                "track order",
+                "order status",
+                "my orders",
+                "latest order",
+                "order history",
+                "delivery status",
+                "payment status",
+                "show my cart",
+                "view my cart",
+                "check my cart",
+                "update cart",
+                "change cart quantity",
+                "remove from cart",
+                "clear my cart",
+                "thank you",
+                "thanks",
+                "hello",
+                "hi",
+                "good morning",
+                "good evening"
+        };
+
+        for (String phrase : noProductSearchPhrases) {
+
+            if (text.equals(phrase) || text.startsWith(phrase + " ")) {
+                return false;
+            }
         }
-    }
 
-    return false;
-}
+        String[] productSearchPhrases = {
+                "makhana",
+                "product",
+                "products",
+                "show me",
+                "find",
+                "search",
+                "browse",
+                "recommend",
+                "buy",
+                "purchase",
+                "want to order",
+                "place an order",
+                "direct order",
+                "add to cart",
+                "product details",
+                "product price",
+                "product stock",
+                "available products"
+        };
 
-private boolean isGeneralProductBrowseRequest(String message) {
+        for (String phrase : productSearchPhrases) {
 
-    if (message == null || message.isBlank()) {
+            if (text.contains(phrase)) {
+                return true;
+            }
+        }
+
         return false;
     }
 
-    String text = message.toLowerCase().trim();
 
-    String[] phrases = {
-            "show all products",
-            "show available products",
-            "show me all products",
-            "show me available products",
-            "available products",
-            "all products",
-            "list products",
-            "list all products",
-            "what products do you have",
-            "what products are available",
-            "which products are available",
-            "display all products",
-            "browse products",
-            "show me products"
-    };
+    // GENERAL PRODUCT CATALOGUE SEARCH
 
-    for (String phrase : phrases) {
-        if (text.contains(phrase)) {
-            return true;
+    private boolean isGeneralProductBrowseRequest(String message) {
+
+        if (message == null || message.isBlank()) {
+            return false;
         }
-    }
 
-    return false;
-}
+        String text = message.toLowerCase().trim();
+
+        String[] phrases = {
+                "show all products",
+                "show available products",
+                "show me all products",
+                "show me available products",
+                "available products",
+                "all products",
+                "list products",
+                "list all products",
+                "what products do you have",
+                "what products are available",
+                "which products are available",
+                "display all products",
+                "browse products",
+                "show me products"
+        };
+
+        for (String phrase : phrases) {
+
+            if (text.contains(phrase)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
